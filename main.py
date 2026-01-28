@@ -13,10 +13,15 @@ from linebot.v3.messaging import (
     ReplyMessageRequest,
     TextMessage,
 )
-from linebot.v3.webhooks import MessageEvent, TextMessageContent, AudioMessageContent
+from linebot.v3.webhooks import MessageEvent, TextMessageContent, AudioMessageContent, ImageMessageContent
 from linebot.v3.exceptions import InvalidSignatureError
 from openai import OpenAI
 from notion_client import Client as NotionClient
+from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request
+from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
 
 load_dotenv()
 
@@ -27,6 +32,10 @@ CHANNEL_SECRET = os.getenv("LINE_CHANNEL_SECRET")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 NOTION_API_KEY = os.getenv("NOTION_API_KEY")
 NOTION_DATABASE_ID = os.getenv("NOTION_DATABASE_ID", "2f33d6e3e98d807ea9b0cac59e3601b3")
+GOOGLE_CREDENTIALS_FILE = os.getenv("GOOGLE_CREDENTIALS_FILE", "credentials.json")
+GOOGLE_TOKEN_FILE = os.getenv("GOOGLE_TOKEN_FILE", "token.json")
+GOOGLE_DRIVE_FOLDER_ID = os.getenv("GOOGLE_DRIVE_FOLDER_ID")
+GOOGLE_DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
 if not CHANNEL_ACCESS_TOKEN or not CHANNEL_SECRET:
     raise ValueError("Please set LINE_CHANNEL_ACCESS_TOKEN and LINE_CHANNEL_SECRET in .env file")
@@ -41,6 +50,34 @@ configuration = Configuration(access_token=CHANNEL_ACCESS_TOKEN)
 handler = WebhookHandler(CHANNEL_SECRET)
 openai_client = OpenAI(api_key=OPENAI_API_KEY)
 notion_client = NotionClient(auth=NOTION_API_KEY)
+
+def get_google_drive_service():
+    """Get Google Drive service with OAuth2 credentials."""
+    creds = None
+
+    # Load existing token
+    if os.path.exists(GOOGLE_TOKEN_FILE):
+        creds = Credentials.from_authorized_user_file(GOOGLE_TOKEN_FILE, GOOGLE_DRIVE_SCOPES)
+
+    # Refresh or get new token
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            if not os.path.exists(GOOGLE_CREDENTIALS_FILE):
+                return None
+            flow = InstalledAppFlow.from_client_secrets_file(GOOGLE_CREDENTIALS_FILE, GOOGLE_DRIVE_SCOPES)
+            creds = flow.run_local_server(port=0)
+
+        # Save token for future use
+        with open(GOOGLE_TOKEN_FILE, "w") as token:
+            token.write(creds.to_json())
+
+    return build("drive", "v3", credentials=creds)
+
+
+# Initialize Google Drive service
+drive_service = get_google_drive_service()
 
 
 @app.route("/callback", methods=["POST"])
@@ -95,21 +132,56 @@ def summarize_text(text: str) -> str:
     return response.choices[0].message.content
 
 
-def save_to_notion(content: str, summary: str, note_type: str = "語音筆記") -> str:
+def save_to_notion(content: str, summary: str, note_type: str = "語音筆記", image_url: str = None) -> str:
     """Save note to Notion database."""
     now = datetime.now().isoformat()
 
+    properties = {
+        "標題": {"title": [{"text": {"content": f"{note_type} - {datetime.now().strftime('%Y/%m/%d %H:%M')}"}}]},
+        "內容": {"rich_text": [{"text": {"content": content[:2000]}}]},
+        "摘要": {"rich_text": [{"text": {"content": summary[:2000]}}]},
+        "類型": {"select": {"name": note_type}},
+        "時間": {"date": {"start": now}},
+    }
+
+    if image_url:
+        properties["圖片連結"] = {"url": image_url}
+
     page = notion_client.pages.create(
         parent={"database_id": NOTION_DATABASE_ID},
-        properties={
-            "標題": {"title": [{"text": {"content": f"{note_type} - {datetime.now().strftime('%Y/%m/%d %H:%M')}"}}]},
-            "內容": {"rich_text": [{"text": {"content": content[:2000]}}]},
-            "摘要": {"rich_text": [{"text": {"content": summary[:2000]}}]},
-            "類型": {"select": {"name": note_type}},
-            "時間": {"date": {"start": now}},
-        },
+        properties=properties,
     )
     return page["url"]
+
+
+def upload_to_google_drive(file_path: str, file_name: str) -> str:
+    """Upload file to Google Drive and return the shareable link."""
+    global drive_service
+    if not drive_service:
+        drive_service = get_google_drive_service()
+    if not drive_service:
+        raise ValueError("Google Drive 未設定。請先執行 python auth_google.py 進行授權")
+
+    file_metadata = {"name": file_name}
+    if GOOGLE_DRIVE_FOLDER_ID:
+        file_metadata["parents"] = [GOOGLE_DRIVE_FOLDER_ID]
+
+    media = MediaFileUpload(file_path, mimetype="image/jpeg")
+    file = drive_service.files().create(
+        body=file_metadata,
+        media_body=media,
+        fields="id"
+    ).execute()
+
+    file_id = file.get("id")
+
+    # Set file to be viewable by anyone with the link
+    drive_service.permissions().create(
+        fileId=file_id,
+        body={"type": "anyone", "role": "reader"}
+    ).execute()
+
+    return f"https://drive.google.com/file/d/{file_id}/view"
 
 
 @handler.add(MessageEvent, message=AudioMessageContent)
@@ -142,6 +214,50 @@ def handle_audio_message(event: MessageEvent):
             notion_url = save_to_notion(transcribed_text, summary)
 
             reply_text = f"✅ 已儲存到 Notion\n\n📝 內容：{transcribed_text}\n\n📋 摘要：{summary}"
+        except Exception as e:
+            reply_text = f"處理失敗: {str(e)}"
+        finally:
+            os.unlink(temp_file_path)
+
+        line_bot_api.reply_message(
+            ReplyMessageRequest(
+                reply_token=event.reply_token,
+                messages=[TextMessage(text=reply_text)],
+            )
+        )
+
+
+@handler.add(MessageEvent, message=ImageMessageContent)
+def handle_image_message(event: MessageEvent):
+    with ApiClient(configuration) as api_client:
+        line_bot_api = MessagingApi(api_client)
+        blob_api = MessagingApiBlob(api_client)
+
+        # Download image from LINE
+        image_content = blob_api.get_message_content(event.message.id)
+
+        # Generate filename with timestamp
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        file_name = f"LINE_image_{timestamp}.jpg"
+
+        # Save to temp file
+        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as temp_file:
+            temp_file.write(image_content)
+            temp_file_path = temp_file.name
+
+        try:
+            # Upload to Google Drive
+            drive_url = upload_to_google_drive(temp_file_path, file_name)
+
+            # Save to Notion
+            notion_url = save_to_notion(
+                content=f"圖片檔案：{file_name}",
+                summary=f"已上傳至 Google Drive",
+                note_type="圖片靈感",
+                image_url=drive_url
+            )
+
+            reply_text = f"✅ 圖片已儲存\n\n🖼️ Google Drive：{drive_url}\n\n📝 Notion：{notion_url}"
         except Exception as e:
             reply_text = f"處理失敗: {str(e)}"
         finally:
