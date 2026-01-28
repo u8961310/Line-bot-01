@@ -1,6 +1,10 @@
 import os
+import re
 import tempfile
 from datetime import datetime
+
+import requests
+from bs4 import BeautifulSoup
 
 from dotenv import load_dotenv
 from flask import Flask, request, abort
@@ -101,13 +105,31 @@ def handle_text_message(event: MessageEvent):
         user_text = event.message.text
 
         try:
-            # Summarize with OpenAI
-            summary = summarize_text(user_text)
+            # Check if text contains URL
+            if is_url(user_text):
+                url = extract_url(user_text)
+                title, content = fetch_webpage_content(url)
 
-            # Save to Notion as 文字摘要
-            notion_url = save_to_notion(user_text, summary, note_type="文字摘要")
+                # Summarize webpage content
+                summary = summarize_text(content)
 
-            reply_text = f"✅ 已儲存到 Notion\n\n📝 原文：{user_text[:200]}{'...' if len(user_text) > 200 else ''}\n\n📋 摘要：{summary}"
+                # Save to Notion as 網頁摘要
+                notion_url = save_to_notion(
+                    content=f"網址：{url}\n\n標題：{title}\n\n內容節錄：{content[:1000]}...",
+                    summary=summary,
+                    note_type="網頁摘要",
+                    image_url=url
+                )
+
+                reply_text = f"✅ 網頁已摘要並儲存\n\n🔗 網址：{url}\n\n📰 標題：{title}\n\n📋 摘要：{summary}"
+            else:
+                # Regular text - summarize with OpenAI
+                summary = summarize_text(user_text)
+
+                # Save to Notion as 文字摘要
+                notion_url = save_to_notion(user_text, summary, note_type="文字摘要")
+
+                reply_text = f"✅ 已儲存到 Notion\n\n📝 原文：{user_text[:200]}{'...' if len(user_text) > 200 else ''}\n\n📋 摘要：{summary}"
         except Exception as e:
             reply_text = f"處理失敗: {str(e)}"
 
@@ -130,6 +152,58 @@ def summarize_text(text: str) -> str:
         max_tokens=500,
     )
     return response.choices[0].message.content
+
+
+def is_url(text: str) -> bool:
+    """Check if text contains a URL."""
+    url_pattern = r'https?://[^\s]+'
+    return bool(re.search(url_pattern, text.strip()))
+
+
+def extract_url(text: str) -> str:
+    """Extract the first URL from text."""
+    url_pattern = r'https?://[^\s]+'
+    match = re.search(url_pattern, text.strip())
+    return match.group(0) if match else None
+
+
+def fetch_webpage_content(url: str) -> tuple[str, str]:
+    """Fetch and extract text content from a webpage. Returns (title, content)."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
+    }
+
+    response = requests.get(url, headers=headers, timeout=10)
+    response.raise_for_status()
+    response.encoding = response.apparent_encoding
+
+    soup = BeautifulSoup(response.text, "html.parser")
+
+    # Remove script and style elements
+    for element in soup(["script", "style", "nav", "footer", "header"]):
+        element.decompose()
+
+    # Get title
+    title = soup.title.string if soup.title else url
+
+    # Get main content
+    # Try to find article or main content
+    main_content = soup.find("article") or soup.find("main") or soup.find("body")
+
+    if main_content:
+        text = main_content.get_text(separator="\n", strip=True)
+    else:
+        text = soup.get_text(separator="\n", strip=True)
+
+    # Clean up text - remove excessive newlines
+    lines = [line.strip() for line in text.split("\n") if line.strip()]
+    content = "\n".join(lines)
+
+    # Limit content length for API
+    if len(content) > 8000:
+        content = content[:8000] + "..."
+
+    return title.strip(), content
 
 
 def save_to_notion(content: str, summary: str, note_type: str = "語音筆記", image_url: str = None) -> str:
