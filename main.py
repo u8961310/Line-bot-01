@@ -41,6 +41,11 @@ GOOGLE_TOKEN_FILE = os.getenv("GOOGLE_TOKEN_FILE", "token.json")
 GOOGLE_DRIVE_FOLDER_ID = os.getenv("GOOGLE_DRIVE_FOLDER_ID")
 GOOGLE_DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
+# Apify settings
+APIFY_API_TOKEN = os.getenv("APIFY_API_TOKEN")
+APIFY_FACEBOOK_ACTOR_ID = "apify~facebook-posts-scraper"
+APIFY_THREADS_ACTOR_ID = "curious_coder~threads-scraper"
+
 if not CHANNEL_ACCESS_TOKEN or not CHANNEL_SECRET:
     raise ValueError("Please set LINE_CHANNEL_ACCESS_TOKEN and LINE_CHANNEL_SECRET in .env file")
 
@@ -54,6 +59,23 @@ configuration = Configuration(access_token=CHANNEL_ACCESS_TOKEN)
 handler = WebhookHandler(CHANNEL_SECRET)
 openai_client = OpenAI(api_key=OPENAI_API_KEY)
 notion_client = NotionClient(auth=NOTION_API_KEY)
+
+
+def show_loading_animation(user_id: str, loading_seconds: int = 20):
+    """Show loading animation to user while processing."""
+    url = "https://api.line.me/v2/bot/chat/loading/start"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {CHANNEL_ACCESS_TOKEN}",
+    }
+    data = {
+        "chatId": user_id,
+        "loadingSeconds": loading_seconds,
+    }
+    try:
+        requests.post(url, json=data, headers=headers, timeout=5)
+    except Exception:
+        pass  # Ignore errors for loading animation
 
 def get_google_drive_service():
     """Get Google Drive service with OAuth2 credentials."""
@@ -103,25 +125,50 @@ def handle_text_message(event: MessageEvent):
         line_bot_api = MessagingApi(api_client)
 
         user_text = event.message.text
+        user_id = event.source.user_id
+
+        # Show loading animation while processing
+        show_loading_animation(user_id)
 
         try:
             # Check if text contains URL
             if is_url(user_text):
                 url = extract_url(user_text)
-                title, content = fetch_webpage_content(url)
 
-                # Summarize webpage content
-                summary = summarize_text(content)
+                # Check if it's Facebook or Threads URL - use Apify
+                if is_facebook_url(url):
+                    title, content = fetch_apify_content(url, "facebook")
+                    summary = summarize_text(content)
+                    notion_url = save_to_notion(
+                        content=f"網址：{url}\n\n{content}",
+                        summary=summary,
+                        note_type="Facebook 貼文",
+                        image_url=url
+                    )
+                    reply_text = f"✅ Facebook 貼文已摘要並儲存\n\n🔗 網址：{url}\n\n👤 {title}\n\n📋 摘要：{summary}"
 
-                # Save to Notion as 網頁摘要
-                notion_url = save_to_notion(
-                    content=f"網址：{url}\n\n標題：{title}\n\n內容節錄：{content[:1000]}...",
-                    summary=summary,
-                    note_type="網頁摘要",
-                    image_url=url
-                )
+                elif is_threads_url(url):
+                    title, content = fetch_apify_content(url, "threads")
+                    summary = summarize_text(content)
+                    notion_url = save_to_notion(
+                        content=f"網址：{url}\n\n{content}",
+                        summary=summary,
+                        note_type="Threads 貼文",
+                        image_url=url
+                    )
+                    reply_text = f"✅ Threads 貼文已摘要並儲存\n\n🔗 網址：{url}\n\n👤 {title}\n\n📋 摘要：{summary}"
 
-                reply_text = f"✅ 網頁已摘要並儲存\n\n🔗 網址：{url}\n\n📰 標題：{title}\n\n📋 摘要：{summary}"
+                else:
+                    # Regular webpage - use BeautifulSoup
+                    title, content = fetch_webpage_content(url)
+                    summary = summarize_text(content)
+                    notion_url = save_to_notion(
+                        content=f"網址：{url}\n\n標題：{title}\n\n內容節錄：{content[:1000]}...",
+                        summary=summary,
+                        note_type="網頁摘要",
+                        image_url=url
+                    )
+                    reply_text = f"✅ 網頁已摘要並儲存\n\n🔗 網址：{url}\n\n📰 標題：{title}\n\n📋 摘要：{summary}"
             else:
                 # Regular text - summarize with OpenAI
                 summary = summarize_text(user_text)
@@ -165,6 +212,103 @@ def extract_url(text: str) -> str:
     url_pattern = r'https?://[^\s]+'
     match = re.search(url_pattern, text.strip())
     return match.group(0) if match else None
+
+
+def is_facebook_url(url: str) -> bool:
+    """Check if URL is a Facebook URL."""
+    facebook_patterns = [
+        r'facebook\.com',
+        r'fb\.com',
+        r'fb\.watch',
+        r'www\.facebook\.com',
+        r'm\.facebook\.com',
+    ]
+    return any(re.search(pattern, url, re.IGNORECASE) for pattern in facebook_patterns)
+
+
+def is_threads_url(url: str) -> bool:
+    """Check if URL is a Threads URL."""
+    threads_patterns = [
+        r'threads\.net',
+        r'www\.threads\.net',
+    ]
+    return any(re.search(pattern, url, re.IGNORECASE) for pattern in threads_patterns)
+
+
+def fetch_apify_content(url: str, platform: str) -> tuple[str, str]:
+    """
+    Fetch content from Facebook or Threads using Apify API.
+    Returns (title, content).
+    """
+    if not APIFY_API_TOKEN:
+        raise ValueError("請設定 APIFY_API_TOKEN 環境變數")
+
+    # Select actor based on platform
+    if platform == "facebook":
+        actor_id = APIFY_FACEBOOK_ACTOR_ID
+        input_data = {
+            "startUrls": [{"url": url}],
+            "resultsLimit": 1,
+        }
+    elif platform == "threads":
+        actor_id = APIFY_THREADS_ACTOR_ID
+        input_data = {
+            "startUrls": [url],
+            "resultsLimit": 1,
+        }
+    else:
+        raise ValueError(f"不支援的平台: {platform}")
+
+    # Call Apify API - run actor synchronously and get dataset items
+    api_url = f"https://api.apify.com/v2/acts/{actor_id}/run-sync-get-dataset-items"
+    headers = {
+        "Content-Type": "application/json",
+    }
+    params = {
+        "token": APIFY_API_TOKEN,
+        "timeout": 120,  # 2 minutes timeout
+    }
+
+    response = requests.post(api_url, json=input_data, headers=headers, params=params, timeout=180)
+    response.raise_for_status()
+
+    items = response.json()
+
+    if not items:
+        raise ValueError(f"Apify 未能取得 {platform} 內容")
+
+    # Parse result based on platform
+    item = items[0]
+
+    if platform == "facebook":
+        title = item.get("pageName") or item.get("userName") or "Facebook 貼文"
+        text_content = item.get("text") or item.get("postText") or ""
+        timestamp = item.get("time") or item.get("timestamp") or ""
+        likes = item.get("likes") or item.get("likesCount") or 0
+        comments = item.get("comments") or item.get("commentsCount") or 0
+        shares = item.get("shares") or item.get("sharesCount") or 0
+
+        content = f"發布者：{title}\n"
+        if timestamp:
+            content += f"時間：{timestamp}\n"
+        content += f"\n{text_content}\n"
+        content += f"\n👍 {likes} | 💬 {comments} | 🔄 {shares}"
+
+    elif platform == "threads":
+        username = item.get("ownerUsername") or item.get("username") or "Unknown"
+        title = f"@{username} 的 Threads"
+        text_content = item.get("text") or item.get("caption") or ""
+        timestamp = item.get("timestamp") or item.get("takenAt") or ""
+        likes = item.get("likesCount") or item.get("likeCount") or 0
+        replies = item.get("repliesCount") or item.get("replyCount") or 0
+
+        content = f"發布者：@{username}\n"
+        if timestamp:
+            content += f"時間：{timestamp}\n"
+        content += f"\n{text_content}\n"
+        content += f"\n❤️ {likes} | 💬 {replies}"
+
+    return title, content
 
 
 def fetch_webpage_content(url: str) -> tuple[str, str]:
@@ -264,6 +408,9 @@ def handle_audio_message(event: MessageEvent):
         line_bot_api = MessagingApi(api_client)
         blob_api = MessagingApiBlob(api_client)
 
+        # Show loading animation while processing
+        show_loading_animation(event.source.user_id)
+
         # Download audio from LINE
         audio_content = blob_api.get_message_content(event.message.id)
 
@@ -306,6 +453,9 @@ def handle_image_message(event: MessageEvent):
     with ApiClient(configuration) as api_client:
         line_bot_api = MessagingApi(api_client)
         blob_api = MessagingApiBlob(api_client)
+
+        # Show loading animation while processing
+        show_loading_animation(event.source.user_id)
 
         # Download image from LINE
         image_content = blob_api.get_message_content(event.message.id)
